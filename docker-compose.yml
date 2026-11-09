@@ -1,0 +1,32 @@
+services:
+  victim:
+    build: ./victim
+    container_name: victim
+    networks:
+      lab:
+        ipv4_address: 172.20.0.10
+
+  attacker:
+    build: ./attacker
+    container_name: attacker
+    tty: true
+    stdin_open: true
+    networks:
+      lab:
+        ipv4_address: 172.20.0.20
+
+  sniffer:
+    image: nicolaka/netshoot
+    container_name: sniffer
+    network_mode: "service:victim"
+    cap_add: [NET_ADMIN, NET_RAW]
+    volumes:
+      - ./captures:/captures
+    command: tcpdump -i eth0 -U -w /captures/lab.pcap
+
+networks:
+  lab:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24

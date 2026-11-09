@@ -1,0 +1,7 @@
+- id: PS-001
+  titre: Scan de ports TCP
+  source: pcap
+  condition: "ports_distincts >= 100"
+  fenetre: 10s
+  severite: moyenne
+  attack: T1046

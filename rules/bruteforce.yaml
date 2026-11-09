@@ -1,0 +1,7 @@
+- id: BF-001
+  titre: Brute force SSH
+  source: auth.log
+  condition: "echecs_auth >= 10"
+  fenetre: 60s
+  severite: haute
+  attack: T1110

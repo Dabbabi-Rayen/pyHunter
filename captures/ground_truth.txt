@@ -1,0 +1,10 @@
+2026-11-09T18:48:10Z PHASE=benign_start
+2026-11-09T18:48:18Z BENIGN: 3 legitimate logins by alice (success)
+2026-11-09T18:48:26Z BENIGN: 2 mistyped-password failures by alice (below any sane threshold)
+2026-11-09T18:48:28Z PHASE=benign_end
+2026-11-09T18:48:48Z PHASE=recon tool=nmap -sS -p 1-1000 src=172.20.0.20 dst=172.20.0.10
+2026-11-09T18:48:49Z PHASE=recon_end
+2026-11-09T18:49:10Z PHASE=bruteforce tool=hydra user=alice -t 4 src=172.20.0.20
+2026-11-09T18:50:06Z PHASE=bruteforce_end
+2026-11-09T18:50:11Z PHASE=access method=ssh user=alice password=sunshine1
+2026-11-09T18:50:12Z PHASE=access_end
