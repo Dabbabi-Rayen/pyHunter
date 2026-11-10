@@ -1,3 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyhunter"
+version = "0.1.0"
+description = "Offline attack hunting on PCAP and authentication logs"
+requires-python = ">=3.11"
+dependencies = [
+    "PyYAML>=6.0",
+    "scapy>=2.5",
+    "python-evtx>=0.8.1",
+]
+
+[project.scripts]
+pyhunter = "pyhunter.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
