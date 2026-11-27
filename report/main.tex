@@ -1,0 +1,698 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[english]{babel}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{parskip}
+\usepackage{microtype}
+\usepackage{lmodern}
+
+% All black -- no colors anywhere
+\lstdefinestyle{pycode}{
+  frame=single,
+  basicstyle=\ttfamily\small,
+  numberstyle=\tiny,
+  numbers=left,
+  numbersep=8pt,
+  breaklines=true,
+  showstringspaces=false,
+  tabsize=4,
+  language=Python
+}
+\lstdefinestyle{bash}{
+  frame=single,
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  showstringspaces=false
+}
+\lstdefinestyle{yaml}{
+  frame=single,
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  showstringspaces=false
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{PyHunter -- Offline Attack Hunting}
+\lhead{\leftmark}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\hypersetup{
+  colorlinks=false,
+  hidelinks,
+  pdftitle={PyHunter Laboratory Report}
+}
+
+\begin{document}
+
+% ── Title page ────────────────────────────────────────────────────────────────
+\begin{titlepage}
+  \centering
+
+  % University logo
+  % HOW TO GET IT:
+  %   Download the official Tekup University logo from the university website
+  %   or your student portal. Save it as tekup_logo.png and upload it to
+  %   Overleaf. Then replace the \fbox line below with:
+  %   \includegraphics[width=5cm]{tekup_logo}
+  \includegraphics[width=5cm]{tekup_logo}
+
+  \vspace{1.5cm}
+  {\Huge\bfseries PyHunter\par}
+  \vspace{0.4cm}
+  {\Large Offline Attack Hunting for PCAP,\\[4pt]
+  Authentication Logs, and Windows Security Events\par}
+  \vspace{1.8cm}
+  \rule{\linewidth}{0.5pt}\\[0.4cm]
+  {\large\bfseries Laboratory Report\par}
+  \rule{\linewidth}{0.5pt}\\[1.8cm]
+
+  \begin{tabular}{rl}
+    \textbf{Students}   & Rayen Dabbabi \\[2pt]
+                        & Mouaffek Zighem \\[8pt]
+    \textbf{Professor}  & Oussama BAKALI \\[8pt]
+    \textbf{Course}     & Network Security / SOC Analysis \\
+  \end{tabular}
+
+  \vfill
+  {\small This project uses synthetic laboratory data only.\\
+  All captures were generated in an isolated Docker environment.}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% ── 1. Introduction ───────────────────────────────────────────────────────────
+\section{Introduction}
+
+PyHunter is an offline attack-hunting tool written in Python 3.11. It ingests
+three types of telemetry: network packet captures (PCAP), Linux SSH
+authentication logs (\texttt{auth.log}), and Windows Security event logs
+(EVTX). It normalises them into a common event model, applies configurable
+YAML detection rules, correlates related findings, and produces structured
+JSON and self-contained HTML incident reports.
+
+The project was developed and validated entirely against synthetic laboratory
+data generated inside an isolated Docker environment. No real systems or
+production networks were involved at any stage.
+
+\subsection{Objectives}
+\begin{itemize}[leftmargin=1.5em]
+  \item Build a modular, parser-agnostic detection pipeline in Python.
+  \item Implement a sliding-window threshold detector with burst separation.
+  \item Detect four attack patterns: TCP port scanning, SSH brute force,
+        RDP brute force, and high-entropy DNS queries.
+  \item Correlate a brute-force burst with a subsequent successful login to
+        identify probable account compromise.
+  \item Optionally enrich indicators of compromise with VirusTotal.
+  \item Produce reproducible JSON and HTML incident reports.
+  \item Validate all behaviour with an automated pytest test suite.
+\end{itemize}
+
+\subsection{Scope and Safety}
+All activity was performed inside an isolated Docker bridge network
+(\texttt{172.20.0.0/24}). The containers have no route to the public internet.
+The included datasets use private RFC-1918 addresses and synthetic packet data.
+
+% ── 2. Laboratory Environment ─────────────────────────────────────────────────
+\section{Laboratory Environment}
+
+\subsection{Architecture}
+The laboratory is defined in \texttt{docker-compose.yml} and creates three
+containers on a dedicated bridge network:
+
+\begin{table}[H]
+  \centering
+  \caption{Docker laboratory containers}
+  \begin{tabular}{llp{7cm}}
+    \toprule
+    \textbf{Container} & \textbf{IP} & \textbf{Role} \\
+    \midrule
+    \texttt{victim}   & 172.20.0.10 & OpenSSH server; target of all attacks \\
+    \texttt{attacker} & 172.20.0.20 & Ubuntu with nmap, Hydra, sshpass, dnsutils \\
+    \texttt{sniffer}  & shared with victim & tcpdump writing to \texttt{captures/lab.pcap} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The sniffer shares the victim's network namespace so it captures every packet
+that enters or leaves the victim interface.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{docker_ps}
+  \caption{\texttt{docker ps} output showing all three containers running}
+  \label{fig:docker-ps}
+\end{figure}
+
+\subsection{Attack Scenario}
+The controlled scenario is executed by \texttt{run\_scenario.sh} in four phases:
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Benign activity} --- three successful SSH logins by user
+        \texttt{alice}, two deliberate wrong-password failures, and a ping.
+        Validates that the detector does not false-alarm on normal traffic.
+  \item \textbf{Reconnaissance} --- nmap SYN scan of ports 1--1000.
+        Approximately 1\,000 TCP SYN packets sent in under two seconds.
+  \item \textbf{Brute force} --- Hydra tries every password in
+        \texttt{passwords.txt} using four parallel connections (\texttt{-t 4}).
+        Each failure is recorded by sshd in \texttt{auth.log}.
+        Hydra eventually finds the correct password (\texttt{sunshine1}).
+  \item \textbf{Access} --- the attacker logs in manually and runs
+        \texttt{id; whoami} to confirm access.
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{scenario_run}
+  \caption{Scenario execution output showing all four attack phases}
+  \label{fig:scenario}
+\end{figure}
+
+% ── 3. Datasets ───────────────────────────────────────────────────────────────
+\section{Datasets}
+
+\subsection{Dataset V1 --- Live Capture}
+Dataset V1 was produced by running the Docker laboratory and executing
+\texttt{run\_scenario.sh}. It contains real packets and real sshd log lines.
+
+\begin{table}[H]
+  \centering
+  \caption{Dataset V1 ground truth}
+  \begin{tabular}{llp{7cm}}
+    \toprule
+    \textbf{Finding} & \textbf{Source IP} & \textbf{Description} \\
+    \midrule
+    Port scan       & 172.20.0.20 & $\sim$1\,000 distinct ports, 18:48:48 UTC \\
+    SSH brute force & 172.20.0.20 & 26 failures, 18:49:10--18:50:06 UTC \\
+    Compromise      & 172.20.0.20 & Successful login at 18:49:29 UTC \\
+    Benign          & 172.20.0.20 & 3 logins + 2 failures before attack; 0 alerts \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Dataset V2 --- Synthetic Reproducible Dataset}
+Dataset V2 is generated entirely in Python by
+\texttt{tools/generate\_dataset\_v2.py} using Scapy, without requiring Docker.
+It is designed to be harder than V1 by including decoy activity that must
+\emph{not} trigger alerts:
+
+\begin{table}[H]
+  \centering
+  \caption{Dataset V2 ground truth and expected alert behaviour}
+  \begin{tabular}{lllp{4cm}}
+    \toprule
+    \textbf{Source IP} & \textbf{Activity} & \textbf{Expected} & \textbf{Reason} \\
+    \midrule
+    172.20.0.30 & 3 SSH failures       & No alert & Below threshold \\
+    172.20.0.21 & 10 fast SSH failures & BF-001   & 10 failures in $<$60 s \\
+    172.20.0.21 & Successful login     & CORR-001 & Login after brute force \\
+    172.20.0.22 & 10 slow SSH failures & No alert & Span $>$ 60 s window \\
+    172.20.0.21 & 150-port scan (fast) & PS-001   & 150 ports in $<$10 s \\
+    172.20.0.23 & 150-port scan (slow) & No alert & 1 port/s; too slow \\
+    172.20.0.21 & 3 high-entropy DNS   & DNS-001  & Entropy $\geq$ 3.5 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ── 4. Log Files and Telemetry ────────────────────────────────────────────────
+\section{Log Files and Telemetry}
+
+\subsection{PCAP Files}
+A PCAP file is a binary recording of every network packet on the monitored
+interface. PyHunter reads PCAP files using Scapy and extracts two event types:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{TCP SYN packets} (\texttt{conn\_syn}) --- connection attempts
+        where the SYN flag is set and ACK is clear (flag mask \texttt{0x02}).
+        SYN-ACK replies are discarded. Used for port-scan detection.
+  \item \textbf{DNS queries} (\texttt{dns\_query}) --- packets containing a
+        DNS question record (\texttt{qr == 0}). The query name is decoded and
+        its Shannon entropy is computed per label. Used for DNS detection.
+\end{itemize}
+
+\subsection{Linux auth.log}
+The SSH daemon appends one line to \texttt{/var/log/auth.log} per
+authentication event. Three patterns are relevant:
+
+\begin{lstlisting}[style=bash, caption={auth.log line patterns}]
+# Failed attempt
+Nov  9 18:49:13 host sshd[57]: Failed password for alice from 172.20.0.20 port 44242 ssh2
+
+# Successful login
+Nov  9 18:49:29 host sshd[58]: Accepted password for alice from 172.20.0.20 port 44252 ssh2
+
+# Too many failures -- SSH kicked the client
+Nov  9 18:49:33 host sshd[57]: error: maximum authentication attempts exceeded for alice from 172.20.0.20 port 44242 ssh2 [preauth]
+\end{lstlisting}
+
+Syslog timestamps omit the year. PyHunter requires \texttt{--year} when
+processing \texttt{auth.log} to reconstruct fully-qualified UTC timestamps.
+
+\subsection{Windows Security EVTX}
+PyHunter uses \texttt{python-evtx} to parse Windows Security event records
+and filters for:
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Event ID 4625} --- failed logon $\rightarrow$ \texttt{auth\_failure}
+  \item \textbf{Event ID 4624} --- successful logon $\rightarrow$ \texttt{auth\_success}
+  \item \textbf{LogonType = 10} --- Remote Desktop (RDP) sessions only
+\end{itemize}
+
+% ── 5. System Architecture and Data Model ─────────────────────────────────────
+\section{System Architecture and Data Model}
+
+\subsection{Processing Pipeline}
+All data flows through a linear pipeline with strict module boundaries:
+
+\begin{figure}[H]
+  \centering
+  \renewcommand{\arraystretch}{1.5}
+  \begin{tabular}{c}
+    \texttt{PCAP / auth.log / EVTX} \\
+    $\downarrow$ \\
+    \textbf{Parsers} (\texttt{pcap.py}, \texttt{auth.py}, \texttt{evtx.py}) \\
+    $\downarrow$ \\
+    \textbf{Normalised Event list} (\texttt{models.py}) \\
+    $\downarrow$ \\
+    \textbf{Threshold Detector} (\texttt{detect.py}) + YAML Rules (\texttt{rules/}) \\
+    $\downarrow$ \\
+    \textbf{Alert list} (\texttt{models.py}) \\
+    $\downarrow$ \\
+    \textbf{Correlator} (\texttt{correlate.py}) \\
+    $\downarrow$ \\
+    \textbf{VirusTotal Enrichment} (\texttt{enrich.py}) \quad [optional] \\
+    $\downarrow$ \\
+    \textbf{Report} (\texttt{report.py}) $\rightarrow$ JSON / HTML \\
+  \end{tabular}
+  \caption{PyHunter processing pipeline}
+  \label{fig:pipeline}
+\end{figure}
+
+\subsection{The Event Dataclass}
+Every parser produces \texttt{Event} objects --- a frozen Python dataclass:
+
+\begin{lstlisting}[style=pycode, caption={Event dataclass (models.py)}]
+@dataclass(frozen=True)
+class Event:
+    ts: datetime        # always UTC, timezone-aware
+    source: str         # "auth.log" | "pcap" | "evtx"
+    kind: str           # "auth_failure" | "auth_success" |
+                        # "auth_maxtries" | "conn_syn" | "dns_query"
+    src_ip: Optional[str] = None
+    dst_ip: Optional[str] = None
+    src_port: Optional[int] = None
+    dst_port: Optional[int] = None
+    user: Optional[str] = None
+    raw: str = ""
+    extra: dict = field(default_factory=dict)
+\end{lstlisting}
+
+\subsection{The Alert Dataclass}
+Detectors produce \texttt{Alert} objects:
+
+\begin{lstlisting}[style=pycode, caption={Alert dataclass (models.py)}]
+@dataclass(frozen=True)
+class Alert:
+    rule_id: str        # e.g. "BF-001"
+    title: str
+    severity: str       # "moyenne" | "haute" | "critique"
+    attack: str         # MITRE ATT&CK technique ID
+    src_ip: Optional[str]
+    first_seen: datetime
+    last_seen: datetime
+    count: int          # events that triggered the alert
+    evidence: tuple     # up to 5 raw lines for the report
+\end{lstlisting}
+
+\subsection{Module Responsibilities}
+\begin{table}[H]
+  \centering
+  \caption{Module responsibilities}
+  \begin{tabular}{lp{9.5cm}}
+    \toprule
+    \textbf{Module} & \textbf{Responsibility} \\
+    \midrule
+    \texttt{models.py}    & Defines \texttt{Event} and \texttt{Alert} dataclasses \\
+    \texttt{auth.py}      & Parses \texttt{auth.log} with regex; emits auth events \\
+    \texttt{pcap.py}      & Reads PCAP with Scapy; emits \texttt{conn\_syn} and \texttt{dns\_query} \\
+    \texttt{evtx.py}      & Reads Windows EVTX; emits RDP auth events \\
+    \texttt{rules.py}     & Loads and validates YAML rules; no \texttt{eval()} \\
+    \texttt{detect.py}    & Sliding-window threshold detector; one alert per burst \\
+    \texttt{correlate.py} & Links brute-force alerts to subsequent successful logins \\
+    \texttt{enrich.py}    & VirusTotal lookups with local JSON cache \\
+    \texttt{report.py}    & Builds JSON and self-contained HTML reports \\
+    \texttt{cli.py}       & Argument parsing; wires the full pipeline \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ── 6. Detection Rules ────────────────────────────────────────────────────────
+\section{Detection Rules}
+
+\subsection{Rule Format}
+Rules are YAML files in \texttt{rules/}. The loader in \texttt{rules.py}
+validates conditions with a strict regular expression and never calls
+\texttt{eval()}. Supported metrics:
+
+\begin{table}[H]
+  \centering
+  \caption{Supported YAML rule metrics}
+  \begin{tabular}{lll}
+    \toprule
+    \textbf{YAML metric} & \textbf{Measures} & \textbf{Event kind} \\
+    \midrule
+    \texttt{echecs\_auth}     & Auth failure count           & \texttt{auth\_failure} \\
+    \texttt{ports\_distincts} & Distinct destination ports   & \texttt{conn\_syn} \\
+    \texttt{requetes\_dns}    & High-entropy DNS query count & \texttt{dns\_query} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Implemented Rules}
+\begin{table}[H]
+  \centering
+  \caption{Detection rules}
+  \begin{tabular}{lllll}
+    \toprule
+    \textbf{ID} & \textbf{Detection} & \textbf{Source} & \textbf{Condition} & \textbf{ATT\&CK} \\
+    \midrule
+    PS-001  & TCP port scan    & pcap     & 100 distinct ports / 10 s & T1046 \\
+    BF-001  & SSH brute force  & auth.log & 10 failures / 60 s        & T1110 \\
+    RDP-001 & RDP brute force  & evtx     & 10 failures / 60 s        & T1110.001 \\
+    DNS-001 & High-entropy DNS & pcap     & 3 queries / 60 s          & T1568.002 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{lstlisting}[style=yaml, caption={BF-001 rule (rules/bruteforce.yaml)}]
+- id: BF-001
+  titre: Brute force SSH
+  source: auth.log
+  condition: "echecs_auth >= 10"
+  fenetre: 60s
+  severite: haute
+  attack: T1110
+\end{lstlisting}
+
+The French field names (\texttt{titre}, \texttt{fenetre}, \texttt{severite})
+are intentional: the project was originally written for a French-language lab.
+\texttt{rules.py} maps them to internal Python identifiers.
+
+% ── 7. Detection Algorithm ────────────────────────────────────────────────────
+\section{Detection Algorithm}
+
+\subsection{Sliding Window}
+The core detector in \texttt{detect.py} implements a per-source-IP sliding
+window. For each rule, events are grouped by \texttt{src\_ip}. Within each
+group a \texttt{deque} maintains the current window:
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item Append the new event to the right of the deque.
+  \item Pop events from the left that are older than \texttt{window\_s}.
+  \item Measure the window (count, distinct ports, or high-entropy DNS count).
+  \item If the measure meets the threshold and no burst is active, start a
+        burst (after trimming stragglers --- see below).
+  \item If a burst is active and the gap since the last event exceeds
+        \texttt{window\_s}, close the burst and emit one \texttt{Alert}.
+  \item After processing all events, emit any still-open burst.
+\end{enumerate}
+
+This produces \textbf{one alert per burst}, not one alert per event.
+
+\subsection{Burst Separation}
+A known problem with per-IP detectors is that benign failures preceding an
+attack share the same source IP and can inflate the alert's start time.
+The \texttt{\_trim\_onset} function addresses this by computing a gap threshold:
+
+\[
+  \text{gap\_s} = \frac{2 \times \text{window\_s}}{\text{threshold}}
+\]
+
+Events before the last gap wider than \texttt{gap\_s} are dropped from the
+burst onset. For BF-001 (window = 60 s, threshold = 10):
+
+\[
+  \text{gap\_s} = \frac{2 \times 60}{10} = 12 \text{ seconds}
+\]
+
+In Dataset V1, Alice's two benign failures at 18:48:20 are separated from
+Hydra's first guess at 18:49:10 by a 50-second gap, which is wider than
+12 seconds. The trim step excludes them, and the alert correctly starts at
+18:49:10.
+
+\subsection{Correlation}
+\texttt{correlate.py} scans every brute-force alert (rule IDs starting with
+\texttt{BF-}) and searches for an \texttt{auth\_success} event from the same
+IP within a 120-second grace window after the burst ends. If found, a
+\texttt{CORR-001} alert is emitted with severity \texttt{critique} and
+ATT\&CK technique T1078 (Valid Accounts).
+
+\subsection{High-Entropy DNS Detection}
+Shannon entropy measures the randomness of a string:
+
+\[
+  H = -\sum_{c} \frac{n_c}{L} \log_2 \frac{n_c}{L}
+\]
+
+where $n_c$ is the count of character $c$ and $L$ is the string length.
+PyHunter computes entropy per DNS label (the segment before the first dot).
+Labels with $H \geq 3.5$ are flagged. Three or more such queries from the
+same IP within 60 seconds trigger DNS-001.
+
+Normal domains like \texttt{google} have $H \approx 2.6$. Randomly generated
+labels like \texttt{a8K2mP9xQ4rT7vN} have $H \approx 4.0$.
+
+% ── 8. Analysis Results ───────────────────────────────────────────────────────
+\section{Analysis Results}
+
+\subsection{Running the Analysis}
+
+\begin{lstlisting}[style=bash, caption={Analysing Dataset V2 with report output}]
+pyhunter analyze \
+  --pcap dataset_v2/lab.pcap \
+  --auth dataset_v2/auth.log \
+  --year 2026 \
+  --rules rules \
+  --json-output reports/dataset_v2-report.json \
+  --html-output reports/dataset_v2-report.html
+\end{lstlisting}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{terminal_v2}
+  \caption{Terminal output: Dataset V2 analysis showing 4 alerts}
+  \label{fig:terminal-v2}
+\end{figure}
+
+\subsection{Dataset V2 Alert Results}
+The analysis of Dataset V2 produces exactly four alerts, matching the ground
+truth in \texttt{dataset\_v2/ground\_truth.txt}:
+
+\begin{table}[H]
+  \centering
+  \caption{Dataset V2 alert results}
+  \begin{tabular}{lllll}
+    \toprule
+    \textbf{Rule} & \textbf{Severity} & \textbf{ATT\&CK} & \textbf{Source IP} & \textbf{Count} \\
+    \midrule
+    PS-001   & moyenne  & T1046     & 172.20.0.21 & 150 ports \\
+    BF-001   & haute    & T1110     & 172.20.0.21 & 10 failures \\
+    CORR-001 & critique & T1078     & 172.20.0.21 & 1 success \\
+    DNS-001  & moyenne  & T1568.002 & 172.20.0.21 & 3 queries \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The slow attacks from 172.20.0.22 and 172.20.0.23 produced zero alerts,
+confirming that the time-window logic correctly distinguishes fast attacks
+from slow, spread-out activity.
+
+\subsection{HTML Report}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{html_report}
+  \caption{Self-contained HTML incident report opened in browser}
+  \label{fig:html-report}
+\end{figure}
+
+\subsection{Dataset V1 Analysis}
+
+\begin{lstlisting}[style=bash, caption={Analysing Dataset V1}]
+pyhunter analyze \
+  --pcap dataset_v1/lab.pcap \
+  --auth dataset_v1/auth.log \
+  --year 2026 \
+  --rules rules
+\end{lstlisting}
+
+Dataset V1 produces three alerts: PS-001 (port scan), BF-001 (SSH brute
+force with 26 failures), and CORR-001 (successful login at 18:49:29 UTC).
+The two benign failures at 18:48:20 are correctly excluded from the brute
+force alert by the burst-separation logic.
+
+% ── 9. VirusTotal Enrichment ──────────────────────────────────────────────────
+\section{VirusTotal Enrichment}
+
+\subsection{Architecture}
+The \texttt{VirusTotalEnricher} class in \texttt{enrich.py} supports three
+operating modes:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Online} --- makes a live API call to VirusTotal and writes
+        the result to a local JSON cache file.
+  \item \textbf{Cached} --- returns the previously saved result without any
+        network request.
+  \item \textbf{Offline} --- if the IOC is in the cache, returns it;
+        otherwise returns \texttt{unavailable}. No network call is ever made.
+\end{itemize}
+
+The API key is read from the \texttt{VT\_API\_KEY} environment variable and
+is never hardcoded. The cache is stored at \texttt{cache/virustotal.json}.
+
+\subsection{IOC Extraction}
+\texttt{extract\_iocs()} collects all unique source IPs, destination IPs, and
+DNS query names from the normalised event list. For the lab datasets these are
+private \texttt{172.20.x.x} addresses, so VirusTotal will not have useful
+intelligence for them.
+
+\subsection{Offline Mode Usage}
+
+\begin{lstlisting}[style=bash, caption={Running enrichment in offline mode}]
+pyhunter analyze \
+  --pcap dataset_v2/lab.pcap \
+  --auth dataset_v2/auth.log \
+  --year 2026 \
+  --rules rules \
+  --enrich \
+  --offline \
+  --cache cache/virustotal.json
+\end{lstlisting}
+
+% ── 10. Testing ───────────────────────────────────────────────────────────────
+\section{Testing}
+
+\subsection{Test Suite Overview}
+The project includes eleven test modules covering every component:
+
+\begin{table}[H]
+  \centering
+  \caption{Test modules and coverage}
+  \begin{tabular}{lp{9cm}}
+    \toprule
+    \textbf{Test file} & \textbf{What it covers} \\
+    \midrule
+    \texttt{test\_auth.py}        & auth.log regex parsing, timestamp reconstruction \\
+    \texttt{test\_bruteforce.py}  & Sliding window, burst separation, threshold edge cases \\
+    \texttt{test\_portscan.py}    & Distinct-port counting, slow scan non-alert \\
+    \texttt{test\_dns.py}         & Entropy calculation, DNS rule thresholds \\
+    \texttt{test\_correlate.py}   & CORR-001 timing, IP isolation, grace window \\
+    \texttt{test\_evtx.py}        & EVTX XML parsing, LogonType filtering \\
+    \texttt{test\_enrich.py}      & Cache read/write, offline mode, HTTP error handling \\
+    \texttt{test\_report.py}      & JSON structure, HTML escaping \\
+    \texttt{test\_scenarios.py}   & Cross-source isolation, multi-rule scenarios \\
+    \texttt{test\_cli.py}         & Argument validation, pipeline integration \\
+    \texttt{test\_dataset\_v2.py} & Full acceptance test against Dataset V2 ground truth \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Running the Tests}
+
+\begin{lstlisting}[style=bash, caption={Running the full test suite}]
+pytest -q
+\end{lstlisting}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{pytest_output}
+  \caption{pytest output showing all tests passing}
+  \label{fig:pytest}
+\end{figure}
+
+\subsection{Key Test Cases}
+
+The acceptance test in \texttt{test\_dataset\_v2.py} asserts the exact
+expected output:
+
+\begin{lstlisting}[style=pycode, caption={Dataset V2 acceptance test (tests/test\_dataset\_v2.py)}]
+def test_dataset_v2_matches_ground_truth():
+    events, alerts = analyze(
+        "dataset_v2/lab.pcap",
+        "dataset_v2/auth.log",
+        2026, "rules",
+    )
+    assert len(events) == 337
+    assert [(a.rule_id, a.src_ip) for a in alerts] == [
+        ("PS-001",   "172.20.0.21"),
+        ("BF-001",   "172.20.0.21"),
+        ("CORR-001", "172.20.0.21"),
+        ("DNS-001",  "172.20.0.21"),
+    ]
+
+def test_dataset_v2_does_not_alert_on_slow_or_benign_sources():
+    _, alerts = analyze("dataset_v2/lab.pcap",
+                        "dataset_v2/auth.log", 2026, "rules")
+    sources = {a.src_ip for a in alerts}
+    assert "172.20.0.22" not in sources  # slow SSH
+    assert "172.20.0.23" not in sources  # slow port scan
+    assert "172.20.0.30" not in sources  # benign failures
+\end{lstlisting}
+
+% ── 11. Known Limitations ─────────────────────────────────────────────────────
+\section{Known Limitations}
+
+\begin{itemize}[leftmargin=1.5em]
+  \item The detector is threshold-based and not a full behavioural model.
+        Attacks deliberately spread over a long period will not be detected.
+  \item Events are grouped by source IP. NAT can merge multiple actors into
+        a single IP, causing false positives or missed detections.
+  \item High DNS entropy is a heuristic and can produce false positives on
+        legitimate services that use random-looking subdomains.
+  \item PCAP cannot reveal failed SSH passwords because SSH authentication
+        is encrypted. Authentication results come from \texttt{auth.log} only.
+  \item A CORR-001 alert proves temporal and source-IP correlation, not that
+        the successful password was one of the guessed passwords.
+  \item The EVTX implementation focuses on RDP (LogonType 10) only.
+  \item VirusTotal results depend on API quota and whether the indicator is
+        publicly observable. Private lab addresses return no useful data.
+\end{itemize}
+
+% ── 12. Conclusion ────────────────────────────────────────────────────────────
+\section{Conclusion}
+
+PyHunter demonstrates a complete, modular offline attack-hunting pipeline
+built entirely in Python. Starting from raw network captures and server logs,
+the tool normalises heterogeneous telemetry into a single event model, applies
+configurable YAML detection rules through a sliding-window algorithm, and
+correlates related findings into an incident narrative.
+
+The four implemented detections --- TCP port scanning, SSH brute force, RDP
+brute force, and high-entropy DNS --- cover the most common initial-access
+techniques observed in laboratory scenarios and map directly to MITRE ATT\&CK
+techniques T1046, T1110, T1110.001, and T1568.002.
+
+Dataset V2 validates both the true-positive and true-negative behaviour of the
+detector: fast attacks are correctly flagged while slow, spread-out activity
+below the time-window threshold produces no alerts. The automated pytest suite
+provides regression coverage for every component, from individual parsers to
+the full end-to-end pipeline.
+
+The project is intentionally scoped to offline, analyst-driven investigation.
+Response actions are left to an authorised analyst, ensuring that no automated
+containment is triggered solely on a threshold alert.
+
+\end{document}

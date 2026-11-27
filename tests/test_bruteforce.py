@@ -59,10 +59,15 @@ def test_benign_window_has_no_alert():
     assert detect_threshold(benign, load_rules("rules/bruteforce.yaml")[0]) == []
 
 
-def test_dataset_alert_bounds_documented():
-    # Characterization test: the alert absorbs the 2 benign failures
-    # (same IP, within 60 s of hydra's first guess). See docs/expected_findings.md.
+def test_dataset_onset_excludes_benign_typos():
     ev = parse_file("dataset_v1/auth.log", 2026)
     a = detect_threshold(ev, load_rules("rules/bruteforce.yaml")[0])[0]
-    assert a.count == 28
-    assert a.first_seen.isoformat().startswith("2026-11-09T18:48:2")
+    print("ONSET:", a.first_seen, a.last_seen, a.count)
+    assert a.count == 26
+    assert a.first_seen.isoformat().startswith("2026-11-09T18:49:1")
+
+
+def test_straggler_before_burst_is_trimmed():
+    stray = fails(2, T0 - timedelta(seconds=40), 3)
+    a = detect_threshold(stray + fails(12, T0, 1), RULE)
+    assert len(a) == 1 and a[0].count == 12 and a[0].first_seen == T0

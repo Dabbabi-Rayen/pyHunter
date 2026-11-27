@@ -1,0 +1,8 @@
+- id: DNS-001
+  titre: Requêtes DNS à entropie élevée
+  source: pcap
+  condition: "requetes_dns >= 3"
+  fenetre: 60s
+  severite: moyenne
+  attack: T1568.002
+  entropie_min: 3.5

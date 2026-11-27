@@ -8,6 +8,8 @@ import yaml
 METRICS = {
     "echecs_auth": ("count", "auth_failure"),
     "ports_distincts": ("distinct_ports", "conn_syn"),
+    "requêtes_dns": ("high_entropy_dns", "dns_query"),
+    "requetes_dns": ("high_entropy_dns", "dns_query"),
 }
 COND = re.compile(r"^\s*(\w+)\s*(>=|>)\s*(\d+)\s*$")
 WIN = re.compile(r"^\s*(\d+)\s*(s|m)\s*$")
@@ -25,6 +27,7 @@ class Rule:
     severity: str
     attack: str
     metric: str = "count"
+    entropy_threshold: float = 3.5
 
 
 def _window(text: str) -> int:
@@ -49,5 +52,6 @@ def load_rules(path: str) -> list[Rule]:
             kind=kind, op=m[2], threshold=int(m[3]),
             window_s=_window(r["fenetre"]), severity=r["severite"],
             attack=r["attack"], metric=metric,
+            entropy_threshold=float(r.get("entropie_min", 3.5)),
         ))
     return rules
